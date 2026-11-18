@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 from torchvision import transforms as T
-from .config import UP
+from .config import UP, DEFAULT_FINETUNE_EPOCHS
 from .detectors import module, package
 from .additional_models import (IMAGENET_MEAN, IMAGENET_STD, CLIP_MEAN, CLIP_STD,
                                 training_blocker, definitions)
@@ -17,29 +17,30 @@ def recipe(name, epochs=None):
     if reason:
         raise ValueError(reason)
     if name.startswith('npr'):
-        result = dict(family='npr', epochs=50, microbatch=32, effective_batch=32,
+        result = dict(family='npr', microbatch=32, effective_batch=32,
                       lr=2e-4, weight_decay=0., optimizer='adam', betas=[0.9,0.999],
                       schedule='npr_step', seed=100, sampling='shuffle',
                       upstream='npr/train.py; networks/trainer.py; README 4-class command')
     elif name.startswith('effort_'):
-        result = dict(family='effort', epochs=10, microbatch=4, effective_batch=32,
+        result = dict(family='effort', microbatch=4, effective_batch=32,
                       lr=2e-4, weight_decay=5e-4, optimizer='adam', betas=[0.9,0.999],
                       schedule='constant', seed=1024, sampling='shuffle',
                       upstream='effort/DeepfakeBench/training/config/detector/effort.yaml')
     elif name == 'fatformer':
-        result = dict(family='fatformer', epochs=25, microbatch=1, effective_batch=256,
+        result = dict(family='fatformer', microbatch=1, effective_batch=256,
                       lr=4e-4, weight_decay=0., optimizer='adam', betas=[.9,.999],
                       schedule='fatformer_step', seed=42, sampling='shuffle',
                       loss_precision='float32 (wavelet backward compatibility)',
                       upstream='FatFormer CVPR2024 paper sections 3 and 4.1; released forward Eq10/11',
                       implementation='Paper-derived WildFC fine-tuning; weight decay 0 and seed 42 are explicit defaults; released checkpoint retained')
     elif name == 'spai':
-        result = dict(family='spai', epochs=35, microbatch=1, effective_batch=32,
-                      lr=5e-4*32/512, weight_decay=.05, optimizer='native_spai',
+        result = dict(family='spai', microbatch=1, effective_batch=32,
+                      lr=5e-4, weight_decay=.05, optimizer='native_spai',
+                      warmup_lr=2.5e-7, min_lr=2.5e-7,
                       schedule='native_spai', seed=0, sampling='shuffle',
                       upstream='spai/configs/spai.yaml; spai/optimizer.py; spai/__main__.py')
     elif name.startswith('drct_'):
-        result = dict(family='drct', epochs=17, microbatch=256 if '_clip_' in name else 64,
+        result = dict(family='drct', microbatch=256 if '_clip_' in name else 64,
                       effective_batch=256 if '_clip_' in name else 64,
                       lr=1e-4, weight_decay=4e-5, optimizer='adamw', betas=[.9,.999],
                       schedule='drct_cosine5', feature_chunk_size=8 if '_clip_' in name else 4,
@@ -47,9 +48,8 @@ def recipe(name, epochs=None):
                       upstream='drct/scripts/train_contrastive.py; README ConvB/UnivFD commands')
     else:
         raise ValueError(name)
-    result.update(smoothing=0., warmup_fraction=0.)
-    if epochs is not None:
-        result['epochs'] = epochs
+    result.update(smoothing=0., warmup_fraction=0.,
+                  epochs=DEFAULT_FINETUNE_EPOCHS if epochs is None else epochs)
     return result
 
 
@@ -120,10 +120,9 @@ def optimizer(model, config):
     params=[p for p in model.parameters() if p.requires_grad]
     if config['optimizer']=='native_spai':
         native=model.config.clone();native.defrost()
-        factor=config['effective_batch']/512
-        native.TRAIN.BASE_LR=5e-4*factor
-        native.TRAIN.MIN_LR=2.5e-7*factor
-        native.TRAIN.WARMUP_LR=2.5e-7*factor
+        native.TRAIN.BASE_LR=config['lr']
+        native.TRAIN.MIN_LR=config['min_lr']
+        native.TRAIN.WARMUP_LR=config['warmup_lr']
         native.TRAIN.EPOCHS=config['epochs']
         native.freeze()
         module('spai.optimizer',UP/'spai/spai/optimizer.py')
@@ -149,10 +148,11 @@ def learning_rate(optimizer, config, epoch, step, total_updates):
     elif schedule=='native_spai':
         # Equivalent timm cosine schedule, indexed in optimizer updates after accumulation.
         warmup=5*total_updates/config['epochs']
-        minimum=2.5e-7*config['effective_batch']/512
+        minimum=config['min_lr']
+        warmup_start=config['warmup_lr']
         for group in optimizer.param_groups:
             base=config['lr']*group.get('lr_scale',1.)
-            value=minimum+(base-minimum)*step/max(1,warmup) if step<warmup else minimum+(base-minimum)*(1+math.cos(math.pi*step/total_updates))/2
+            value=warmup_start+(base-warmup_start)*step/max(1,warmup) if step<warmup else minimum+(base-minimum)*(1+math.cos(math.pi*step/total_updates))/2
             group['lr']=value
         return
     else:

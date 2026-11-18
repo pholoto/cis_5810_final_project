@@ -17,6 +17,22 @@ from scripts import run_wildfc as workflow
 
 
 class ClassicalWorkflowTests(unittest.TestCase):
+    def test_finetuned_workflow_detects_reconstruction_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = root / 'data/wildfc/drct_reconstructions/manifest.jsonl'
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text('')
+            with patch.object(workflow, 'ROOT', root), \
+                 patch('sys.argv', ['run_wildfc.py', '--mode', 'finetuned']), \
+                 patch.object(workflow.subprocess, 'run') as execute, \
+                 patch('ai_detector.additional_models.available_extras', return_value=(['drct_convnext_sdv14'], {})), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                workflow.main()
+            command = execute.call_args_list[-1].args[0]
+            self.assertIn('drct_convnext_sdv14', command)
+            self.assertEqual(Path(command[command.index('--reconstructions') + 1]), manifest)
+
     def test_filter_requires_strictly_better_than_majority(self):
         import numpy as np
         from ai_detector.classical_ensemble import select_above_majority

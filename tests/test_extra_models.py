@@ -15,6 +15,30 @@ from ai_detector.manifests import manifest_digest
 
 
 class AdditionalModelTests(unittest.TestCase):
+    def test_all_trainable_detectors_default_to_twenty_epochs(self):
+        from ai_detector.config import ALL_MODELS
+        from ai_detector.training_recipes import recipe as all_recipes
+        for name in ALL_MODELS:
+            if name == 'npr_no_crop':
+                continue
+            with self.subTest(model=name):
+                self.assertEqual(all_recipes(name)['epochs'], 20)
+                self.assertEqual(all_recipes(name, epochs=3)['epochs'], 3)
+
+    def test_spai_uses_published_unscaled_learning_rates(self):
+        config=recipe('spai')
+        self.assertEqual((config['lr'],config['warmup_lr'],config['min_lr']),(.0005,2.5e-7,2.5e-7))
+        parameters=[torch.nn.Parameter(torch.ones(1)),torch.nn.Parameter(torch.ones(1))]
+        opt=torch.optim.AdamW([{'params':[parameters[0]],'lr_scale':1.},
+                               {'params':[parameters[1]],'lr_scale':.2}],lr=config['lr'])
+        learning_rate(opt,config,0,0,2000)
+        self.assertAlmostEqual(opt.param_groups[0]['lr'],2.5e-7)
+        learning_rate(opt,config,2,250,2000)
+        self.assertAlmostEqual(opt.param_groups[0]['lr'],(.0005+2.5e-7)/2)
+        self.assertAlmostEqual(opt.param_groups[1]['lr'],(.0001+2.5e-7)/2)
+        learning_rate(opt,config,20,2000,2000)
+        self.assertAlmostEqual(opt.param_groups[0]['lr'],2.5e-7)
+
     def test_fatformer_freezes_shared_backbone_but_updates_adapters(self):
         from ai_detector.additional_training import trainable_model
         model=torch.nn.Module()
@@ -50,11 +74,11 @@ class AdditionalModelTests(unittest.TestCase):
     def test_training_limits_and_model_specific_schedules(self):
         self.assertIsNone(training_blocker('fatformer'))
         fat=recipe('fatformer')
-        self.assertEqual((fat['epochs'],fat['effective_batch'],fat['lr']), (25,256,.0004))
+        self.assertEqual((fat['epochs'],fat['effective_batch'],fat['lr']), (20,256,.0004))
         self.assertIn('reconstructed',training_blocker('drct_convnext_sdv14'))
         self.assertIsNone(training_blocker('drct_convnext_sdv14',Path('manifest')))
         npr=recipe('npr')
-        self.assertEqual((npr['optimizer'],npr['lr'],npr['epochs']),('adam',.0002,50))
+        self.assertEqual((npr['optimizer'],npr['lr'],npr['epochs']),('adam',.0002,20))
         opt=torch.optim.Adam([torch.nn.Parameter(torch.ones(1))],lr=npr['lr'])
         learning_rate(opt,npr,10,10,500)
         self.assertAlmostEqual(opt.param_groups[0]['lr'],.0002)

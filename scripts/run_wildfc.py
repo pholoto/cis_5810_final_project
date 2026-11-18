@@ -28,6 +28,10 @@ def main():
         subprocess.run([sys.executable, *map(str, command)], cwd=ROOT, check=True)
 
     execute('scripts/prepare_wildfc.py')
+    if args.mode == 'finetuned' and args.reconstructions is None:
+        default_reconstructions = ROOT / 'data/wildfc/drct_reconstructions/manifest.jsonl'
+        if default_reconstructions.is_file():
+            args.reconstructions = default_reconstructions
     folder = {'voting': 'pretrained_voting', 'pretrained': 'pretrained_meta',
               'finetuned': 'finetuned_meta'}[args.mode]
     output = (args.output or ROOT / 'reports' / folder).resolve()

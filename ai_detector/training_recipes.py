@@ -4,7 +4,7 @@ import random
 from types import SimpleNamespace
 import torch
 from torchvision import transforms as T
-from .config import UP
+from .config import UP, DEFAULT_FINETUNE_EPOCHS
 from .detectors import module, package
 
 CLIP_MEAN = [0.48145466, 0.4578275, 0.40821073]
@@ -20,7 +20,6 @@ def recipe(name, epochs=None):
     # Fine-tune from the released weights; never reinitialize a pretrained head.
     values = {
         "community_forensics": dict(
-            epochs=20,
             microbatch=4,
             effective_batch=32,
             lr=2e-5,
@@ -29,7 +28,6 @@ def recipe(name, epochs=None):
             warmup_fraction=0.2,
         ),
         "safe": dict(
-            epochs=20,
             microbatch=8,
             effective_batch=32,
             lr=0.01 * 32 / 256,
@@ -38,7 +36,6 @@ def recipe(name, epochs=None):
             warmup_fraction=0.05,
         ),
         "universalfakedetect": dict(
-            epochs=20,
             microbatch=8,
             effective_batch=256,
             lr=1e-4,
@@ -47,7 +44,6 @@ def recipe(name, epochs=None):
             warmup_fraction=0.0,
         ),
         "dda": dict(
-            epochs=1,
             microbatch=1,
             effective_batch=64,
             lr=1e-4,
@@ -56,7 +52,6 @@ def recipe(name, epochs=None):
             warmup_fraction=0.0,
         ),
         "aide": dict(
-            epochs=20,
             microbatch=1,
             effective_batch=32,
             lr=1e-4 * 32 / 256,
@@ -66,8 +61,7 @@ def recipe(name, epochs=None):
         ),
     }[family]
     values = dict(values, family=family)
-    if epochs is not None:
-        values["epochs"] = epochs
+    values["epochs"] = DEFAULT_FINETUNE_EPOCHS if epochs is None else epochs
     return values
 
 

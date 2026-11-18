@@ -6,6 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / ".cache"
 UP = CACHE / "upstream"
+DEFAULT_FINETUNE_EPOCHS = 20
 MODELS = [
     "community_forensics",
     "safe",
