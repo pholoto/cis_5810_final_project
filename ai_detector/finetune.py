@@ -13,11 +13,7 @@ import subprocess
 import sys
 import time
 
-from .config import (
-    ROOT, CACHE, UP, TRAINABLE_MODELS, configure_environment, add_model_selection,
-    parse_model_selection,
-)
-from .artifacts import base_signature
+from .config import ROOT, CACHE, UP, MODELS, ALL_MODELS, configure_environment
 from .manifests import manifest_digest
 
 DEFAULT_OUTPUT = ROOT / "reports/finetuned_meta"
@@ -155,6 +151,46 @@ def prepare_split(original, output):
     return summary
 
 
+def base_signature(name):
+    from .config import COMMUNITY_REPO, COMMUNITY_REVISION
+
+    from .additional_models import EXTRA_MODELS, checkpoint_path
+    if name in EXTRA_MODELS:
+        paths = [checkpoint_path(name)]
+        if name == "fatformer" or name.startswith("drct_clip_"):
+            paths.append(CACHE / "clip/ViT-L-14.pt")
+    elif name == "community_forensics":
+        from huggingface_hub import hf_hub_download
+
+        paths = [
+            Path(
+                hf_hub_download(
+                    COMMUNITY_REPO,
+                    "model.safetensors",
+                    revision=COMMUNITY_REVISION,
+                    cache_dir=str(CACHE / "huggingface"),
+                    local_files_only=True,
+                )
+            )
+        ]
+    else:
+        paths = {
+            "safe": [CACHE / "detectors/safe/checkpoint-best.pth"],
+            "universalfakedetect": [
+                CACHE / "clip/ViT-L-14.pt",
+                CACHE / "detectors/universalfakedetect/fc_weights.pth",
+            ],
+            "dda": [CACHE / "detectors/dda/DDA_ckpt.pth"],
+        }.get(name, [CACHE / f'detectors/aide/{name.removeprefix("aide_")}_train.pth'])
+    result = {}
+    for path in paths:
+        with path.open("rb") as stream:
+            result[str(path.relative_to(CACHE))] = hashlib.file_digest(
+                stream, "sha256"
+            ).hexdigest()
+    return result
+
+
 def updated_state(model):
     # Save trainable parameters and every buffer (including BatchNorm statistics).
     keys = {n for n, p in model.named_parameters() if p.requires_grad} | {
@@ -236,7 +272,7 @@ class Images:
         import torch
         import numpy as np
 
-        seed = 42 + self.epoch * 1000000 + self.draw
+        seed = getattr(self, "seed", 42) + self.epoch * 1000000 + self.draw
         self.draw += 1
         random.seed(seed)
         np.random.seed(seed)
@@ -287,13 +323,6 @@ class Images:
         ), torch.tensor([0, 0, 0, 1, 1, 1])
 
 
-def collate_variable_images(samples):
-    import torch
-
-    images, labels = zip(*samples)
-    return list(images), torch.tensor(labels)
-
-
 def train(args):
     import numpy as np
     import torch
@@ -310,18 +339,21 @@ def train(args):
 
     output = args.output / "checkpoints" / args.model
     output.mkdir(parents=True, exist_ok=True)
+    from .additional_models import training_blocker
+    blocker = training_blocker(args.model, getattr(args, "reconstructions", None))
+    if blocker:
+        raise ValueError(blocker)
     config = recipe(args.model, args.epochs)
     use_cuda = args.device.startswith("cuda")
-    use_amp = use_cuda and args.model != "spai"
     amp_dtype = (
-        torch.bfloat16 if use_amp and torch.cuda.is_bf16_supported() else torch.float16
+        torch.bfloat16 if use_cuda and torch.cuda.is_bf16_supported() else torch.float16
     )
-    config["precision"] = str(amp_dtype) if use_amp else "torch.float32"
+    config["precision"] = str(amp_dtype) if use_cuda else "torch.float32"
     if args.microbatch:
         config["microbatch"] = args.microbatch
     config.update(
         model=args.model,
-        seed=42,
+        seed=config.get("seed", 42),
         input_manifest_sha256=manifest_digest(args.manifest),
         base_signature=base_signature(args.model),
         source_revisions={
@@ -329,17 +361,18 @@ def train(args):
         },
         adapter_sha256={
             p: manifest_digest(Path(__file__).parent / p)
-            for p in ("finetune.py", "training_recipes.py", "detectors.py")
-            + (("spai_adapter.py",) if args.model == "spai" else ())
+            for p in ("finetune.py", "training_recipes.py", "detectors.py", "additional_models.py", "additional_training.py")
         },
         smoke_steps=args.smoke_steps,
         checkpoint_selection="fixed final epoch; no validation or test monitoring",
-        sampling="inverse class frequency; DDA real/fake pairs",
+        sampling=config.get("sampling", "inverse class frequency; DDA real/fake pairs"),
     )
-    if args.model == "spai":
-        from .config import SPAI_CONFIG
-
-        config["spai_config_sha256"] = manifest_digest(SPAI_CONFIG)
+    if args.model == 'spai':
+        config['spai_config_sha256'] = manifest_digest(UP / 'spai/configs/spai.yaml')
+    if args.model.startswith("drct_"):
+        if config["microbatch"] != config["effective_batch"] and not args.smoke_steps:
+            raise ValueError("DRCT contrastive loss requires the full batch; accumulation across smaller batches changes the objective")
+        config["reconstructions_sha256"] = manifest_digest(args.reconstructions)
     protocol = output / "protocol.json"
     if protocol.exists() and json.loads(protocol.read_text()) != config:
         raise ValueError("Training protocol changed; choose a new output directory")
@@ -361,20 +394,26 @@ def train(args):
     for r in rows:
         if hashlib.sha256((ROOT / r["path"]).read_bytes()).hexdigest() != r["sha256"]:
             raise ValueError(f'Image changed: {r["path"]}')
-    seed_all(42)
+    seed_all(config["seed"])
     model, _, _ = build_detector(args.model, args.device)
     trainable_model(model, args.model)
     transform = train_transform(args.model)
+    if args.model.startswith("drct_"):
+        from .reconstructions import training_rows
+        rows = training_rows(rows, args.reconstructions)
     dataset = Images(rows, transform, args.model)
+    dataset.seed = config["seed"]
     micro = config["microbatch"]
     accum = max(1, math.ceil(config["effective_batch"] / micro))
-    optimizer = torch.optim.AdamW(
-        parameter_groups(model, config),
-        lr=config["lr"],
-        weight_decay=config["weight_decay"],
-    )
+    if config.get("optimizer"):
+        from .additional_training import optimizer as extra_optimizer
+        optimizer = extra_optimizer(model, config)
+    else:
+        optimizer = torch.optim.AdamW(
+            parameter_groups(model, config), lr=config["lr"], weight_decay=config["weight_decay"],
+        )
     scaler = torch.amp.GradScaler(
-        "cuda", enabled=use_amp and amp_dtype == torch.float16, init_scale=128.0
+        "cuda", enabled=use_cuda and amp_dtype == torch.float16, init_scale=128.0
     )
     smoke_before = updated_state(model) if args.smoke_steps else None
     resume = output / "last.pt"
@@ -429,11 +468,11 @@ def train(args):
     epoch_loss = 0.0
     start = time.monotonic()
     for epoch in range(start_epoch, config["epochs"]):
-        seed_all(42 + epoch)
+        seed_all(config["seed"] + epoch)
         training_mode(model, args.model)
         dataset.epoch = epoch
         dataset.draw = 0
-        generator = torch.Generator().manual_seed(42 + epoch)
+        generator = torch.Generator().manual_seed(config["seed"] + epoch)
         if args.model == "dda":
             loader = DataLoader(
                 dataset,
@@ -442,6 +481,8 @@ def train(args):
                 generator=generator,
                 num_workers=0,
             )
+        elif config["sampling"] == "shuffle":
+            loader = DataLoader(dataset, batch_size=micro, shuffle=True, generator=generator, num_workers=0)
         else:
             counts = Counter(r["label"] for r in rows)
             sampler = WeightedRandomSampler(
@@ -451,8 +492,7 @@ def train(args):
                 generator=generator,
             )
             loader = DataLoader(
-                dataset, batch_size=micro, sampler=sampler, num_workers=0,
-                collate_fn=collate_variable_images if args.model == "spai" else None,
+                dataset, batch_size=micro, sampler=sampler, num_workers=0
             )
         optimizer.zero_grad(set_to_none=True)
         epoch_loss = resumed_loss if epoch == start_epoch and start_batch else 0.0
@@ -466,7 +506,10 @@ def train(args):
                 x = x.flatten(0, 1)
                 y = y.flatten()
             if batch % accum == 0:
-                if args.model == "dda":
+                if config.get("schedule"):
+                    from .additional_training import learning_rate
+                    learning_rate(optimizer, config, epoch, step, total_updates)
+                elif args.model == "dda":
                     factor = 0.001 + 0.999 * (1 + math.cos(math.pi * step / 1000)) / 2
                 elif args.model == "universalfakedetect":
                     factor = 1.0
@@ -483,18 +526,20 @@ def train(args):
                         )
                         / 2
                     )
-                lr = config["lr"] * factor
+                if not config.get("schedule"):
+                    lr = config["lr"] * factor
                 if args.model in ("safe", "aide_GenImage", "aide_progan", "aide_sd14"):
                     lr = max(1e-6, lr)
-                for group in optimizer.param_groups:
-                    group["lr"] = lr
-            seed_all(42 + epoch * 1000000 + batch)
-            x = [image.to(args.device) for image in x] if args.model == "spai" else x.to(args.device)
+                if not config.get("schedule"):
+                    for group in optimizer.param_groups:
+                        group["lr"] = lr
+            seed_all(config["seed"] + epoch * 1000000 + batch)
+            x = x.to(args.device)
             y = y.to(args.device)
             with torch.autocast(
                 device_type="cuda",
                 dtype=amp_dtype,
-                enabled=use_amp,
+                enabled=use_cuda,
             ):
                 loss = loss_for(model, x, y, args.model, config)
             if not torch.isfinite(loss):
@@ -579,7 +624,6 @@ def predict(args):
     import torch
     from PIL import Image, ImageOps
     from .detectors import build_detector
-    from .artifacts import inference_signature
 
     checkpoint = args.output / "checkpoints" / args.model / "finetuned.pt"
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
@@ -587,18 +631,18 @@ def predict(args):
         raise ValueError("Original weights changed")
     if saved["model"] != args.model:
         raise ValueError("Wrong checkpoint model")
-    if args.model == "spai":
-        from .config import SPAI_CONFIG
-        if saved["config"].get("spai_config_sha256") != manifest_digest(SPAI_CONFIG):
-            raise ValueError("SPAI configuration changed since fine-tuning")
+    if args.model == 'spai':
+        previous_config = saved['config'].get('spai_config_sha256')
+        if previous_config and previous_config != manifest_digest(UP / 'spai/configs/spai.yaml'):
+            raise ValueError('SPAI configuration changed since fine-tuning')
     digest = manifest_digest(checkpoint)
     fingerprint = manifest_digest(args.manifest)
     output = args.output / "base_predictions"
     output.mkdir(exist_ok=True)
     path = output / f"{args.model}.json"
     meta = {"checkpoint_sha256": digest, "input_manifest_sha256": fingerprint}
-    if args.model == "spai":
-        meta["inference_signature"] = inference_signature(args.model, args.device)
+    from .artifacts import inference_signature
+    meta['inference_signature'] = inference_signature(args.model, args.device)
     rows = read_rows(args.manifest)
     if path.exists():
         d = json.loads(path.read_text())
@@ -672,8 +716,9 @@ def main():
     p.add_argument(
         "--phase", choices=["run", "prepare", "train", "predict"], default="run"
     )
-    p.add_argument("--model", choices=TRAINABLE_MODELS)
-    add_model_selection(p, training=True)
+    p.add_argument("--model", choices=ALL_MODELS)
+    p.add_argument("--models", nargs="+", choices=ALL_MODELS, help="Detector order for this experiment")
+    p.add_argument("--reconstructions", type=Path, help="Verified DRCT reconstruction manifest")
     p.add_argument(
         "--epochs",
         type=int,
@@ -689,9 +734,6 @@ def main():
         help="Worker-only optimizer-step test; never publishes a final checkpoint",
     )
     args = p.parse_args()
-    if args.model and args.models:
-        p.error("--model and --models cannot be used together")
-    selected = [args.model] if args.model else parse_model_selection(p, args, training=True)
     if (
         args.gpu_index < 0
         or (args.epochs is not None and args.epochs < 1)
@@ -740,6 +782,12 @@ def main():
 
     with (args.output / "run.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        selected = [args.model] if args.model else (args.models or MODELS)
+        from .additional_models import training_blocker
+        for name in selected:
+            reason = training_blocker(name, args.reconstructions)
+            if reason:
+                raise ValueError(f"{name}: {reason}")
         status = {
             "status": "running",
             "models": selected,
@@ -773,6 +821,8 @@ def main():
                         "--gpu-index",
                         str(args.gpu_index),
                     ]
+                    if args.reconstructions:
+                        command += ["--reconstructions", str(args.reconstructions.resolve())]
                     if args.epochs:
                         command += ["--epochs", str(args.epochs)]
                     if args.microbatch:
@@ -800,10 +850,8 @@ def main():
                         str(args.output / "base_predictions"),
                         "--output",
                         str(args.output),
-                    ] + (
-                        ["--models", *selected] if args.models
-                        else (["--include-npr"] if args.include_npr else [])
-                    ),
+                        "--models", *selected,
+                    ],
                     cwd=ROOT,
                     check=True,
                 )

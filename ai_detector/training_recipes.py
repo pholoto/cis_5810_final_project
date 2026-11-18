@@ -12,6 +12,10 @@ CLIP_STD = [0.26862954, 0.26130258, 0.27577711]
 
 
 def recipe(name, epochs=None):
+    from .additional_models import EXTRA_MODELS
+    if name in EXTRA_MODELS:
+        from .additional_training import recipe as extra_recipe
+        return extra_recipe(name, epochs)
     family = "aide" if name.startswith("aide_") else name
     # Fine-tune from the released weights; never reinitialize a pretrained head.
     values = {
@@ -60,24 +64,6 @@ def recipe(name, epochs=None):
             smoothing=0.1,
             warmup_fraction=0.0,
         ),
-        "npr": dict(
-            epochs=1,
-            microbatch=8,
-            effective_batch=32,
-            lr=2e-4,
-            weight_decay=0.0,
-            smoothing=0.0,
-            warmup_fraction=0.0,
-        ),
-        "spai": dict(
-            epochs=1,
-            microbatch=1,
-            effective_batch=16,
-            lr=1e-4,
-            weight_decay=0.05,
-            smoothing=0.0,
-            warmup_fraction=0.0,
-        ),
     }[family]
     values = dict(values, family=family)
     if epochs is not None:
@@ -86,6 +72,10 @@ def recipe(name, epochs=None):
 
 
 def trainable_model(model, name):
+    from .additional_models import EXTRA_MODELS
+    if name in EXTRA_MODELS:
+        from .additional_training import trainable_model as extra_trainable
+        return extra_trainable(model, name)
     if name == "universalfakedetect":
         model[0].requires_grad_(False)
         model[1].requires_grad_(True)
@@ -103,9 +93,6 @@ def trainable_model(model, name):
     # upstream's no_grad block and therefore also cannot receive gradients.
     elif name.startswith("aide_"):
         model.convnext_proj.requires_grad_(False)
-    elif name == "spai":
-        model.requires_grad_(False)
-        model.detector.cls_head.requires_grad_(True)
     return model
 
 
@@ -115,12 +102,13 @@ def training_mode(model, name):
         model[0].eval()
     elif name.startswith("aide_"):
         model.openclip_convnext_xxl.eval()
-    elif name == "spai":
-        model.eval()
-        model.detector.cls_head.train()
 
 
 def train_transform(name):
+    from .additional_models import EXTRA_MODELS
+    if name in EXTRA_MODELS:
+        from .additional_training import train_transform as extra_transform
+        return extra_transform(name)
     if name == "community_forensics":
         ct = module(
             "commfor_training_transforms", UP / "community/custom_transforms.py"
@@ -189,24 +177,6 @@ def train_transform(name):
             return torch.stack([data.transform_train(p) for p in (*patches, tensor)])
 
         return transform
-
-    if name == "npr":
-        return T.Compose([
-            T.Resize((256, 256)),
-            T.RandomCrop(224),
-            T.RandomHorizontalFlip(),
-            T.ToTensor(),
-            T.Normalize(
-                [0.485, 0.456, 0.406],
-                [0.229, 0.224, 0.225],
-            ),
-        ])
-
-    if name == "spai":
-        from .spai_adapter import preprocess
-
-        return T.Compose([T.RandomHorizontalFlip(), preprocess])
-
     raise ValueError(name)
 
 
@@ -231,6 +201,10 @@ def parameter_groups(model, config):
 
 
 def loss_for(model, x, y, name, config):
+    from .additional_models import EXTRA_MODELS
+    if name in EXTRA_MODELS:
+        from .additional_training import loss_for as extra_loss
+        return extra_loss(model, x, y, name, config)
     if name == "dda":
         from pytorch_metric_learning.losses import ContrastiveLoss
 
@@ -244,7 +218,7 @@ def loss_for(model, x, y, name, config):
         )
         return 0.5 * cls + 0.5 * contrast
     logits = model(x)
-    if name in ("community_forensics", "universalfakedetect", "npr", "spai"):
+    if name in ("community_forensics", "universalfakedetect"):
         return torch.nn.functional.binary_cross_entropy_with_logits(
             logits.flatten().float(), y.float()
         )

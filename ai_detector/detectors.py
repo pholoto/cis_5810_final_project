@@ -31,66 +31,16 @@ def build_detector(name, device="cpu"):
     from torchvision import transforms as T
     from PIL import Image
 
+    from .additional_models import EXTRA_MODELS, build_extra
+    if name in EXTRA_MODELS:
+        return build_extra(name, device)
+
     torch.set_num_threads(2)
     torch.manual_seed(42)
-    if name == "spai":
-        from .spai_adapter import build_spai
-
-        return build_spai(device)
-
     clip_norm = T.Normalize(
         [0.48145466, 0.4578275, 0.40821073], [0.26862954, 0.26130258, 0.27577711]
     )
     weights = CACHE / "detectors"
-
-    if name in ("npr", "npr_no_crop"):
-        crop = name == "npr"
-        npr_directory = UP / "npr"
-        sys.path.insert(0, str(npr_directory))
-
-        from networks.resnet import resnet50
-
-        model = resnet50(num_classes=1)
-
-        checkpoint = torch.load(
-            npr_directory / "NPR.pth",
-            map_location="cpu",
-            weights_only=True,
-        )
-
-        state_dict = {
-            key.removeprefix("module."): value
-            for key, value in checkpoint["model"].items()
-        }
-
-        model.load_state_dict(state_dict, strict=True)
-        model.eval().to(device)
-
-        transform = T.Compose([
-            T.Resize((256, 256)),
-            *([T.CenterCrop(224)] if crop else []),
-            T.ToTensor(),
-            T.Normalize(
-                [0.485, 0.456, 0.406],
-                [0.229, 0.224, 0.225],
-            ),
-        ])
-
-        return (
-            model,
-            transform,
-            {
-                "transform": (
-                    "resize 256x256, center crop 224, ImageNet normalization"
-                    if crop else "resize 256x256, no crop, ImageNet normalization"
-                ),
-                "score": "sigmoid(fake logit)",
-                "binary": True,
-                "device": device,
-                "strict_state_dict": True,
-                "precision": "float32",
-            },
-        )
     if name == "community_forensics":
         import timm
         from safetensors.torch import load_file

@@ -18,3 +18,18 @@ setuptools>=70,<81
 pytorch-metric-learning==2.9.0
 opencv-python-headless>=4.10,<5
 scikit-image>=0.25,<1
+
+# Official adapters for NPR, Effort, SPAI, FatFormer, and DRCT.
+yacs==0.1.8
+einops>=0.8,<1
+loralib==0.1.2
+openai-clip==1.0.1
+transformers>=4.40,<5
+albumentations==1.4.14
+albucore==0.0.16
+filetype>=1.2,<2
+lmdb>=1.5,<2
+seaborn>=0.13,<1
+pandas>=2.2,<3
+scipy>=1.14,<2
+gdown==5.2.0

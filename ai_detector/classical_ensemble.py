@@ -14,7 +14,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.svm import LinearSVC, SVC
 from sklearn.ensemble import RandomForestClassifier
 from threadpoolctl import threadpool_limits
-from .config import ROOT, configure_environment, add_model_selection, parse_model_selection, selected_models
+from .config import ROOT, MODELS, ALL_MODELS, configure_environment
 from .manifests import manifest_digest
 from .ensemble import (load_features, transform_scores, metrics, votes, fit_meta,
                        predict_meta, DEFAULT_CONFIG, render_summary)
@@ -39,9 +39,22 @@ def classifiers(y):
     }
 
 
-def run(manifest, predictions, output, include_npr=False, *, models=None):
-    model_names = selected_models(models, include_npr)
-    rows, x = load_features(manifest, predictions, models=model_names)
+def select_above_majority(x, y, model_order):
+    """Select from training scores only; ties with the majority baseline fail."""
+    counts = np.bincount(y, minlength=2)
+    correct = ((x > .5) == y[:, None]).sum(axis=0)
+    selected = [name for name, value in zip(model_order, correct) if value > counts.max()]
+    if not selected:
+        raise ValueError('No detector exceeds the stacking-training majority-class baseline')
+    return {'candidates': model_order, 'selected': selected,
+            'rule': 'strictly above majority-class accuracy on stacking training, threshold > 0.5',
+            'baseline_accuracy': float(counts.max()/len(y)),
+            'training_accuracy': dict(zip(model_order, (correct/len(y)).tolist()))}
+
+
+def run(manifest, predictions, output, models=None, filter_majority=False):
+    model_order = list(models or MODELS)
+    rows, x = load_features(manifest, predictions, model_order)
     train = np.array([r['split'] == 'train' for r in rows])
     test = np.array([r['split'] == 'test' for r in rows])
     if not (train | test).all() or not train.any() or not test.any():
@@ -52,21 +65,27 @@ def run(manifest, predictions, output, include_npr=False, *, models=None):
     y = np.array([r['label'] for r in rows])
     if set(y[train]) != {0, 1} or set(y[test]) != {0, 1}:
         raise ValueError('Both classes required in each split')
+    selection = None
+    if filter_majority:
+        selection = select_above_majority(x[train], y[train], model_order)
+        selected = selection['selected']
+        x = x[:, [model_order.index(name) for name in selected]]
+        model_order = selected
     models = classifiers(y[train])
     checkpoint_hashes = {
         n: json.loads((predictions / f'{n}.json').read_text()).get('checkpoint_sha256')
-        for n in model_names
+        for n in model_order
     }
     fine_tuned = any(checkpoint_hashes.values())
     if fine_tuned and (not all(checkpoint_hashes.values()) or any(
         r.get('training_role') != 'stacking' for r in rows if r['split'] == 'train'
     )):
-        raise ValueError('Fine-tuned stacking requires checkpoint scores for every selected detector and reserved stacking training rows')
+        raise ValueError('Fine-tuned stacking requires all selected checkpoint scores and reserved stacking training rows')
     protocol = {
-        'manifest_sha256': manifest_digest(manifest), 'model_order': model_names,
-        'prediction_sha256': {n: manifest_digest(predictions / f'{n}.json') for n in model_names},
+        'manifest_sha256': manifest_digest(manifest), 'model_order': model_order,
+        'prediction_sha256': {n: manifest_digest(predictions / f'{n}.json') for n in model_order},
         'train_count': int(train.sum()), 'test_count': int(test.sum()),
-        'features': f'{len(model_names)} frozen detector scores converted to clipped log-odds; linear/SVM scaling fitted on train only',
+        'features': f'{len(model_order)} frozen detector scores converted to clipped log-odds; linear/SVM scaling fitted on train only',
         'selection': 'Fixed settings; no validation, early stopping, test tuning or threshold search',
         'svm_scores': 'Sigmoid of decision margin for storage only, NOT calibrated probabilities; decision threshold is margin > 0',
         'test_note': 'Reused existing benchmark test split, previously inspected',
@@ -75,9 +94,11 @@ def run(manifest, predictions, output, include_npr=False, *, models=None):
                           if isinstance(v, (str, int, float, bool, type(None)))} for n, m in models.items()},
         'mlp_config': DEFAULT_CONFIG,
     }
+    if selection is not None:
+        protocol['detector_selection'] = selection
     if fine_tuned:
         protocol['detector_checkpoint_sha256'] = checkpoint_hashes
-        protocol['features'] = f'{len(model_names)} fine-tuned detector scores converted to clipped log-odds; linear/SVM scaling fitted on reserved stacking train only'
+        protocol['features'] = f'{len(model_order)} fine-tuned detector scores converted to clipped log-odds; linear/SVM scaling fitted on reserved stacking train only'
     output.mkdir(parents=True, exist_ok=True)
     path = output / 'protocol.json'
     if path.exists() and json.loads(path.read_text()) != protocol:
@@ -86,13 +107,13 @@ def run(manifest, predictions, output, include_npr=False, *, models=None):
     status = output / 'status.json'
     status.write_text(json.dumps({'status': 'running'}))
     z = transform_scores(x)
-    scores = {name: x[test, i] for i, name in enumerate(model_names)}
-    scores.update(votes(x[test], model_names))
+    scores = {name: x[test, i] for i, name in enumerate(model_order)}
+    scores.update(votes(x[test], model_order))
     results = {}
     for name, model in models.items():
         print('Training', name, flush=True)
         model.fit(z[train], y[train])
-        joblib.dump({'estimator': model, 'model_order': model_names,
+        joblib.dump({'estimator': model, 'model_order': model_order,
                      'feature_transform': 'ai_detector.ensemble.transform_scores',
                      'protocol': protocol}, output / f'{name}.joblib')
         if name.startswith('svm_'):
@@ -105,7 +126,7 @@ def run(manifest, predictions, output, include_npr=False, *, models=None):
     model, mean, scale, history = fit_meta(x[train], y[train], DEFAULT_CONFIG)
     import torch
     torch.save({'state_dict': model.state_dict(), 'mean': torch.from_numpy(mean),
-                'scale': torch.from_numpy(scale), 'model_order': model_names,
+                'scale': torch.from_numpy(scale), 'model_order': model_order,
                 'config': DEFAULT_CONFIG}, output / 'meta_classifier.pt')
     scores['meta_mlp'] = predict_meta(model, mean, scale, x[test])
     results = {name: metrics(y[test], p) for name, p in scores.items()}
@@ -129,13 +150,13 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--manifest', type=Path, default=ROOT / 'data/wildfc/ensemble_split/all.jsonl')
     p.add_argument('--predictions', type=Path, default=ROOT / '.cache/predictions/pretrained')
+    p.add_argument('--models', nargs='+', choices=ALL_MODELS)
+    p.add_argument('--filter-majority', action='store_true', help='Select detectors exceeding the majority-class baseline on meta-training data')
     p.add_argument('--output', type=Path, default=ROOT / 'reports/pretrained_meta')
-    add_model_selection(p)
     args = p.parse_args()
-    models = parse_model_selection(p, args)
     configure_environment(offline=True)
     with threadpool_limits(limits=2):
-        run(args.manifest, args.predictions, args.output, models=models)
+        run(args.manifest, args.predictions, args.output, args.models, args.filter_majority)
 
 
 if __name__ == '__main__':

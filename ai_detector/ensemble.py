@@ -16,10 +16,7 @@ from sklearn.metrics import (
     roc_auc_score,
     average_precision_score,
 )
-from .config import (
-    DETECTORS, MODELS, EXTENDED_MODELS, ENSEMBLE_MODELS, ROOT,
-    add_model_selection, parse_model_selection, selected_models,
-)
+from .config import MODELS, ALL_MODELS, ROOT
 from .manifests import manifest_digest
 from .reporting import font, text, save_png, NAMES
 from PIL import Image, ImageDraw
@@ -103,38 +100,27 @@ def predict_meta(model, mean, scale, scores):
         return model(x).sigmoid().numpy()
 
 
-def vote_families(models):
-    families = {}
-    for column, name in enumerate(models):
-        families.setdefault(DETECTORS[name].family, []).append(column)
-    return families
-
-
-def vote_method_names(models):
-    return (
-        f"majority_vote_{len(models)}",
-        f"family_vote_{len(vote_families(models))}",
-        f"mean_score_{len(models)}",
-    )
-
-
 def votes(scores, models=None):
-    scores = np.asarray(scores)
-    if models is None and scores.ndim == 2:
-        # Compatibility for existing callers with the original feature layouts.
-        models = {len(MODELS): MODELS, len(EXTENDED_MODELS): EXTENDED_MODELS}.get(scores.shape[1])
-    if models is None or scores.ndim != 2 or scores.shape[1] != len(models):
-        raise ValueError("Provide one detector name per score column")
-    models = selected_models(models)
-    hard = scores > 0.5
+    models = list(models or MODELS)
+    if scores.shape[1] != len(models):
+        raise ValueError("Score columns do not match detector order")
+    hard = (scores > 0.5).astype(np.int32)
+    families = {}
+    for i, name in enumerate(models):
+        family = ("aide" if name.startswith("aide_") else
+                  "npr" if name.startswith("npr") else
+                  "effort" if name.startswith("effort_") else
+                  "drct" if name.startswith("drct_") else name)
+        families.setdefault(family, []).append(i)
+    # A family gets one vote. Even-sized families require a strict majority.
     family_hard = np.column_stack([
-        hard[:, columns].mean(axis=1) > 0.5 for columns in vote_families(models).values()
+        (hard[:, indices].sum(axis=1) > len(indices)/2).astype(np.int32)
+        for indices in families.values()
     ])
-    majority, family, mean = vote_method_names(models)
     return {
-        majority: hard.mean(axis=1),
-        family: family_hard.mean(axis=1),
-        mean: scores.mean(axis=1),
+        f"majority_vote_{len(models)}": hard.mean(axis=1),
+        f"family_vote_{len(families)}": family_hard.mean(axis=1),
+        f"mean_score_{len(models)}": scores.mean(axis=1),
     }
 
 
@@ -160,6 +146,8 @@ def metrics(labels, scores):
 
 
 def load_features(manifest, prediction_dir, models=MODELS):
+    if not models or len(set(models)) != len(models):
+        raise ValueError("Detector order must be nonempty and contain no duplicates")
     rows = [json.loads(line) for line in manifest.read_text().splitlines()]
     fingerprint = manifest_digest(manifest)
     columns = []
@@ -187,6 +175,9 @@ def load_features(manifest, prediction_dir, models=MODELS):
 def render_summary(results, path, train_count, test_count):
     names = {
         **NAMES,
+        "majority_vote_7": "Majority vote (7)",
+        "family_vote_5": "Family vote (5)",
+        "mean_score_7": "Mean score (7)",
         "meta_mlp": "Meta-classifier MLP",
         "logistic_l2": "Logistic regression (L2)",
         "svm_linear": "SVM (linear)",
@@ -194,10 +185,6 @@ def render_summary(results, path, train_count, test_count):
         "random_forest": "Random Forest",
         "xgboost": "XGBoost",
     }
-    for name in results:
-        prefix, _, count = name.rpartition("_")
-        if prefix in ("majority_vote", "family_vote", "mean_score"):
-            names[name] = f"{prefix.replace('_', ' ').capitalize()} ({count})"
     width = 1600
     im = Image.new("RGB", (width, 265 + 55 * len(results)), "#f3f6fa")
     d = ImageDraw.Draw(im)
@@ -232,7 +219,7 @@ def render_summary(results, path, train_count, test_count):
                 else ("white" if i % 2 == 0 else "#e8eef5")
             ),
         )
-        values = [names[name]] + [
+        values = [names.get(name, name.replace("_", " "))] + [
             f"{m[k]*100:.2f}%"
             for k in (
                 "accuracy",
@@ -269,29 +256,24 @@ def render_summary(results, path, train_count, test_count):
     save_png(im, path)
 
 
-def run(manifest, prediction_dir, output, mode="all", model=None, include_npr=False, *, models=None):
+def run(manifest, prediction_dir, output, mode="all", model=None, models=None):
     if mode not in ("all", "voting", "ensemble", "model"):
         raise ValueError(f"Unknown mode: {mode}")
-    selection = selected_models(models, include_npr)
-
-    if mode == "model" and model not in ENSEMBLE_MODELS:
+    if mode == "model" and model not in ALL_MODELS:
         raise ValueError("Single-model evaluation requires a valid model name")
-
-    models = [model] if mode == "model" else selection
-    vote_methods = list(vote_method_names(models))
+    models = [model] if mode == "model" else list(models or MODELS)
     train_meta = mode in ("all", "ensemble")
     output.mkdir(parents=True, exist_ok=True)
     config = dict(DEFAULT_CONFIG)
     config["model_order"] = models
     config["input_manifest_sha256"] = manifest_digest(manifest)
-    config["prediction_sha256"] = {
-        name: manifest_digest(prediction_dir / f"{name}.json") for name in models
-    }
-    config["comparison_methods"] = vote_methods + ["meta_mlp"]
-
+    config["comparison_methods"] = [
+        *votes(np.zeros((1,len(models))), models).keys(),
+        "meta_mlp",
+    ]
     if mode != "all":
         config["comparison_methods"] = {
-            "voting": vote_methods,
+            "voting": list(votes(np.zeros((1,len(models))), models)),
             "ensemble": ["meta_mlp"],
             "model": [],
         }[mode]
@@ -299,6 +281,7 @@ def run(manifest, prediction_dir, output, mode="all", model=None, include_npr=Fa
     protocol = output / "protocol.json"
     if protocol.exists() and json.loads(protocol.read_text()) != config:
         raise ValueError("Protocol differs; use a new experiment output directory")
+    protocol.write_text(json.dumps(config, indent=2) + "\n")
     rows, x = load_features(manifest, prediction_dir, models)
     train = np.array([r["split"] == "train" for r in rows])
     test = np.array([r["split"] == "test" for r in rows])
@@ -310,7 +293,6 @@ def run(manifest, prediction_dir, output, mode="all", model=None, include_npr=Fa
         }:
             raise ValueError(f"Train/test overlap in {key}")
     y = np.array([r["label"] for r in rows])
-    protocol.write_text(json.dumps(config, indent=2) + "\n")
     if train_meta:
         model, mean, scale, history = fit_meta(x[train], y[train], config)
         checkpoint = {
@@ -397,17 +379,10 @@ def main():
     p.add_argument(
         "--mode", choices=["all", "model", "voting", "ensemble"], default="all"
     )
-    add_model_selection(p)
-    p.add_argument("--model", choices=ENSEMBLE_MODELS)
+    p.add_argument("--model", choices=ALL_MODELS)
+    p.add_argument("--models", nargs="+", choices=ALL_MODELS)
     a = p.parse_args()
-    run(
-        a.manifest,
-        a.predictions,
-        a.output,
-        a.mode,
-        a.model,
-        models=parse_model_selection(p, a),
-    )
+    run(a.manifest, a.predictions, a.output, a.mode, a.model, a.models)
 
 
 if __name__ == "__main__":

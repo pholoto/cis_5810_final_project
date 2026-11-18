@@ -18,6 +18,44 @@ from ai_detector.config import CACHE
 
 
 class FineTuneTests(unittest.TestCase):
+    def test_spai_stale_prediction_cache_is_not_reused(self):
+        from ai_detector.manifests import manifest_digest
+        with tempfile.TemporaryDirectory(dir=CACHE) as directory:
+            root = Path(directory)
+            checkpoint = root / 'checkpoints/spai/finetuned.pt'
+            checkpoint.parent.mkdir(parents=True)
+            checkpoint.write_bytes(b'test')
+            manifest = root / 'manifest.jsonl'
+            manifest.write_text('')
+            output = root / 'base_predictions'
+            output.mkdir()
+            old = {'checkpoint_sha256': manifest_digest(checkpoint),
+                   'input_manifest_sha256': manifest_digest(manifest),
+                   'inference_signature': {'version': 'old'}}
+            (output / 'spai.json').write_text(json.dumps({**old, 'results': []}))
+            progress = output / 'spai.progress.jsonl'
+            progress.write_text(json.dumps({'path': 'stale'}) + '\n')
+            (output / 'spai.progress.meta.json').write_text(json.dumps(old))
+            saved = {'model': 'spai', 'config': {'base_signature': {}}}
+            args = SimpleNamespace(model='spai', output=root, manifest=manifest, device='cpu')
+            with patch('torch.load', return_value=saved), patch('ai_detector.finetune.base_signature', return_value={}), \
+                 patch('ai_detector.artifacts.inference_signature', return_value={'version': 'new'}), \
+                 patch('ai_detector.detectors.build_detector', side_effect=RuntimeError('fresh inference')):
+                with self.assertRaisesRegex(RuntimeError, 'fresh inference'):
+                    finetune.predict(args)
+            self.assertEqual(progress.read_text(), '')
+            self.assertEqual(json.loads((output / 'spai.progress.meta.json').read_text())['inference_signature'], {'version': 'new'})
+
+    def test_spai_rejects_checkpoint_with_changed_config(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from ai_detector.finetune import predict
+        saved = {'model': 'spai', 'config': {'base_signature': {}, 'spai_config_sha256': 'wrong'}}
+        args = SimpleNamespace(model='spai', output=Path('unused'), manifest=Path('unused'), device='cpu')
+        with patch('torch.load', return_value=saved), patch('ai_detector.finetune.base_signature', return_value={}):
+            with self.assertRaisesRegex(ValueError, 'SPAI configuration changed'):
+                predict(args)
+
     def test_generated_views_allow_jpeg_and_restore_source_guard(self):
         # Reproduce the large-view failure cheaply with a reduced Pillow limit.
         view = Image.new("RGB", (30, 30))

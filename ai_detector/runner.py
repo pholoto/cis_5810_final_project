@@ -5,18 +5,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import time
 
-from .config import (
-    ROOT, CACHE, DETECTORS, UP, configure_environment, add_model_selection,
-    parse_model_selection,
-)
+from .config import ROOT, CACHE, MODELS, ALL_MODELS, UP, configure_environment
 from .detectors import make_detector
-from .artifacts import inference_signature
 from .manifests import manifest_digest, matching_result, snapshot_manifest
+from .artifacts import inference_signature
 
 
 def worker(args):
@@ -38,11 +34,9 @@ def worker(args):
         torch.cuda.reset_peak_memory_stats()
     progress = args.output / f"{args.model}.progress.jsonl"
     progress_meta = args.output / f"{args.model}.progress.meta.json"
-    provenance = {
-        "input_manifest_sha256": manifest_digest(args.manifest),
-        "inference_signature": getattr(args, "inference_signature", None)
-        or inference_signature(args.model, args.device),
-    }
+    digest = manifest_digest(args.manifest)
+    signature = getattr(args, 'inference_signature', None) or inference_signature(args.model, args.device)
+    provenance = {'input_manifest_sha256': digest, 'inference_signature': signature}
     results = []
     if (
         progress.exists()
@@ -113,7 +107,8 @@ def worker(args):
         print("GPU_MEMORY", json.dumps(metadata), flush=True)
     output = {
         "model": args.model,
-        **provenance,
+        "input_manifest_sha256": manifest_digest(args.manifest),
+        "inference_signature": signature,
         "threshold": 0.5,
         "score_caveat": "Uncalibrated model score, not a probability of authenticity",
         "metadata": metadata,
@@ -125,12 +120,7 @@ def worker(args):
     }
     temporary = args.output / f"{args.model}.json.tmp"
     temporary.write_text(json.dumps(output, indent=2) + "\n")
-    destination = args.output / f"{args.model}.json"
-    if destination.exists():
-        archive = args.output / "previous_predictions" / args.model
-        archive.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(destination, archive / f"{manifest_digest(destination)}.json")
-    temporary.replace(destination)
+    temporary.replace(args.output / f"{args.model}.json")
     progress.unlink(missing_ok=True)
     progress_meta.unlink(missing_ok=True)
 
@@ -138,7 +128,7 @@ def worker(args):
 def report(args):
     from ai_detector.reporting import render_report
 
-    render_report(args.manifest, args.output, args.selected_models)
+    render_report(args.manifest, args.output, args.models or MODELS)
 
 
 def main():
@@ -151,14 +141,14 @@ def main():
     )
     p.add_argument("--manifest", type=Path)
     p.add_argument("--output", type=Path, default=ROOT / "reports/predictions")
-    p.add_argument("--model", choices=DETECTORS)
+    p.add_argument("--model", choices=ALL_MODELS)
+    p.add_argument("--models", nargs="+", choices=ALL_MODELS)
     p.add_argument(
         "--device",
         choices=["cpu", "cuda:0"],
         default=None,
         help="GPU by default; cuda:0 uses the physical GPU selected by --gpu-index",
     )
-    add_model_selection(p)
     p.add_argument(
         "--gpu-index",
         type=int,
@@ -172,9 +162,6 @@ def main():
         help="Save numeric predictions without rendering image tables",
     )
     args = p.parse_args()
-    if args.model and args.models:
-        p.error("--model and --models cannot be used together")
-    args.selected_models = parse_model_selection(p, args)
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
     if args.inputs and args.manifest:
@@ -250,11 +237,8 @@ def main():
 
         with (runtime / f"{args.model}.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            args.inference_signature = inference_signature(args.model, args.device)
-            if matching_result(
-                args.output / f"{args.model}.json", args.manifest,
-                signature=args.inference_signature,
-            ):
+            cached = args.output / f"{args.model}.json"
+            if cached.exists() and matching_result(cached, args.manifest, inference_signature(args.model, args.device)):
                 return
             if args.device == "cuda:0":
                 with (CACHE / f"detectors/gpu{args.gpu_index}_inference.lock").open(
@@ -294,17 +278,11 @@ def main():
         (args.output / "run_status.json").write_text(
             json.dumps(status, indent=2) + "\n"
         )
-        for name in args.selected_models:
+        for name in args.models or MODELS:
             result = args.output / f"{name}.json"
-            if result.exists():
-                try:
-                    signature = inference_signature(name, args.device)
-                except (OSError, ImportError):
-                    # Let the worker record missing artifacts in its normal error log.
-                    signature = None
-                if signature is not None and matching_result(result, args.manifest, signature=signature):
-                    print(f"{name}: reusing matching predictions", flush=True)
-                    continue
+            if result.exists() and matching_result(result, args.manifest, inference_signature(name, args.device)):
+                print(f"{name}: reusing matching predictions", flush=True)
+                continue
             print(
                 f"{name}: running (missing or stale predictions); log: {runtime/name}.log",
                 flush=True,

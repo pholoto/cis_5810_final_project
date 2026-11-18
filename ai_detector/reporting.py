@@ -6,10 +6,17 @@ import io
 import json
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont, ImageOps
-from .config import DETECTORS
 
 ROOT = Path(__file__).resolve().parents[1]
-NAMES = {name: spec.label for name, spec in DETECTORS.items()}
+NAMES = {
+    "community_forensics": "Community Forensics",
+    "safe": "SAFE",
+    "universalfakedetect": "UniversalFakeDetect",
+    "dda": "DDA",
+    "aide_GenImage": "AIDE GenImage",
+    "aide_progan": "AIDE ProGAN",
+    "aide_sd14": "AIDE SD1.4",
+}
 INK = "#172b43"
 MUTED = "#52667a"
 HEADER = "#183b5b"
@@ -145,7 +152,7 @@ def render_report(manifest, output, models):
     pages = []
     for start in range(0, len(records), page_size):
         subset = records[start : start + page_size]
-        width = max(1920, 469 + 202 * len(models) + 30)
+        width = 1920
         height = 215 + 94 * len(subset)
         im = Image.new("RGB", (width, height), BG)
         d = ImageDraw.Draw(im)
@@ -168,7 +175,7 @@ def render_report(manifest, output, models):
         text(d, (363, 123), "Truth", 20, fill="white", bold=True)
         for j, name in enumerate(models):
             label = (
-                NAMES[name]
+                NAMES.get(name, name.replace("_", " "))
                 .replace("Community Forensics", "Community\nForensics")
                 .replace("UniversalFakeDetect", "Universal\nFakeDetect")
                 .replace("AIDE ", "AIDE\n")

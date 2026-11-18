@@ -1,15 +1,11 @@
 """Fetch pinned official source files; all writes stay under the repository."""
 
-import argparse
 from concurrent.futures import ThreadPoolExecutor
+import argparse
 from pathlib import Path
-import sys
 import requests
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-from ai_detector.config import NPR_REVISION, SPAI_REVISION
-
 REPOS = {
     "community": (
         "JeongsooP/Community-Forensics",
@@ -22,9 +18,12 @@ REPOS = {
     ),
     "dda": ("roy-ch/Dual-Data-Alignment", "8b9c06e75e63f4688bc25ac43a7e3412878cf67f"),
     "aide": ("shilinyan99/AIDE", "6725b710d5c437ab2f59792908ce0377dfc907de"),
+    "npr": ("chuangchuangtan/NPR-DeepfakeDetection", "781ced3f7ca2cdc69ec9dd4ef27e8d0b3c07752a"),
+    "effort": ("YZY-stack/Effort-AIGI-Detection", "96f5dea2b534d400cfd7003f053c7e93c8e16461"),
+    "spai": ("mever-team/spai", "8ff7b3b6779b4fcb43cf313471d9cb1c62d129a4"),
+    "fatformer": ("Michel-liu/FatFormer", "febc24c333d38b70fb8a00662ff67a38f681ad42"),
+    "drct": ("beibuwandeluori/DRCT", "01aa7d0b6de903cf3208801f8f6b469edffbc762"),
     "dinov2": ("facebookresearch/dinov2", "7764ea0f912e53c92e82eb78a2a1631e92725fc8"),
-    "npr": ("chuangchuangtan/NPR-DeepfakeDetection", NPR_REVISION),
-    "spai": ("mever-team/spai", SPAI_REVISION),
 }
 
 
@@ -44,20 +43,10 @@ def fetch(item):
                 file.startswith(("dinov2/layers/", "dinov2/models/", "dinov2/hub/"))
                 and file.endswith(".py")
             )
-
-        elif name == "spai":
-            keep = file in ("LICENSE", "configs/spai.yaml") or (
-                file.startswith("spai/") and file.endswith(".py")
-            )
         else:
-            keep = (
-                (name == "npr" and file == "NPR.pth")
-                or file == "LICENSE"
-                or file.endswith(
-                    (".py", ".sh", ".json", ".yaml", ".yml", ".txt", ".md")
-                )
+            keep = file == "LICENSE" or file.endswith(
+                (".py", ".sh", ".json", ".yaml", ".yml", ".txt", ".md", ".txt.gz")
             )
-
         if not keep:
             continue
         path = base / file
@@ -66,6 +55,10 @@ def fetch(item):
             and (base / "REVISION").exists()
             and (base / "REVISION").read_text().strip() == sha
         ):
+            continue
+        if item.get("size") == 0:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"")
             continue
         response = requests.get(
             f"https://raw.githubusercontent.com/{repo}/{sha}/{file}", timeout=60
@@ -79,11 +72,8 @@ def fetch(item):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--only", choices=REPOS, help="Fetch one source (SPAI is opt-in)")
+    parser.add_argument('--only', choices=REPOS, help='Fetch one model source')
     args = parser.parse_args()
-    sources = (
-        [(args.only, REPOS[args.only])] if args.only
-        else [(name, spec) for name, spec in REPOS.items() if name != "spai"]
-    )
+    selected = [(name, repo) for name, repo in REPOS.items() if not args.only or name == args.only]
     with ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(fetch, sources))
+        list(pool.map(fetch, selected))

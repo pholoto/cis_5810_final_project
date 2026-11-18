@@ -101,7 +101,7 @@ def download(job):
                     )
                     response.raise_for_status()
                 if "text/html" in response.headers.get("Content-Type", ""):
-                    raise RuntimeError("Download returned HTML instead of weights")
+                    raise RuntimeError("Download returned HTML instead of weights: " + BeautifulSoup(response.text, "html.parser").get_text(" ", strip=True)[:350])
                 append = response.status_code == 206 and offset > 0
                 if append and not response.headers.get("Content-Range", "").startswith(
                     f"bytes {offset}-"

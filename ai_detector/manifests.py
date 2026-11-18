@@ -5,11 +5,11 @@ import json
 
 
 def manifest_digest(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def matching_result(path, manifest, *, signature=None):
+def matching_result(path, manifest, inference_signature=None):
     """Only reuse results produced from the exact immutable input snapshot."""
     if not path.exists():
         return False
@@ -18,7 +18,7 @@ def matching_result(path, manifest, *, signature=None):
         records = [json.loads(line) for line in manifest.read_text().splitlines()]
         return (
             data.get("input_manifest_sha256") == manifest_digest(manifest)
-            and (signature is None or data.get("inference_signature") == signature)
+            and (inference_signature is None or data.get("inference_signature") == inference_signature)
             and len(data["results"]) == len(records)
             and all(
                 (a["path"], a.get("label"), a.get("sha256"))

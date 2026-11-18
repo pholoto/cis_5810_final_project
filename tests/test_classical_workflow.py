@@ -17,6 +17,15 @@ from scripts import run_wildfc as workflow
 
 
 class ClassicalWorkflowTests(unittest.TestCase):
+    def test_filter_requires_strictly_better_than_majority(self):
+        import numpy as np
+        from ai_detector.classical_ensemble import select_above_majority
+        labels = np.array([0, 0, 0, 1])
+        scores = np.array([[.1,.1], [.1,.1], [.1,.1], [.9,.1]])
+        result = select_above_majority(scores, labels, ['strong', 'always_real'])
+        self.assertEqual(result['selected'], ['strong'])
+        self.assertEqual(result['baseline_accuracy'], .75)
+
     def setUp(self):
         CACHE.mkdir(exist_ok=True)
         self.temp = tempfile.TemporaryDirectory(dir=CACHE)
@@ -73,12 +82,6 @@ class ClassicalWorkflowTests(unittest.TestCase):
 
     def test_finetuned_pipeline_trains_all_stackers_in_same_folder(self):
         from ai_detector import finetune
-        import os
-        import sys
-        from unittest.mock import Mock
-
-        if os.name == "nt":
-            self.enterContext(patch.dict(sys.modules, {"fcntl": Mock(LOCK_EX=2, LOCK_NB=4)}))
         output = self.root / 'finetuned_meta'
         argv = ['finetune', '--output', str(output), '--gpu-index', '0']
         with patch('sys.argv', argv), patch.object(finetune, 'prepare_split',
