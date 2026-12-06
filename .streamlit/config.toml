@@ -1,0 +1,13 @@
+[server]
+address = "127.0.0.1"
+headless = true
+maxUploadSize = 16
+
+[browser]
+gatherUsageStats = false
+
+[runner]
+fastReruns = false
+
+[theme]
+primaryColor = "#087F78"
