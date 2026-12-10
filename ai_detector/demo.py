@@ -11,7 +11,7 @@ import warnings
 
 from PIL import Image, ImageOps
 
-from .inference import CLASSIFIERS, DETECTOR_ORDER, DetectorRun, EnsemblePrediction
+from .inference import CLASSIFIERS, DETECTOR_ORDER, DetectorRun
 
 MAX_UPLOAD_MIB = 16
 MAX_EDGE = 6_000
@@ -89,7 +89,7 @@ class AnalysisInput:
 class DemoSession:
     key: AnalysisInput | None = None
     run: DetectorRun | None = None
-    ensembles: dict[str, EnsemblePrediction] = field(default_factory=dict)
+    ensembles: dict = field(default_factory=dict)
     running: bool = False
 
     def select(self, key):
@@ -120,12 +120,13 @@ class DemoSession:
         finally:
             self.running = False
 
-    def classify(self, backend, classifier):
+    def classify(self, backend, classifier, *, cache_key=None):
         if self.run is None:
             raise DemoError("Analyze an image before choosing a result.")
-        if classifier not in self.ensembles:
-            self.ensembles[classifier] = backend.infer_ensemble(self.run, classifier)
-        return self.ensembles[classifier]
+        key = classifier if cache_key is None else cache_key
+        if key not in self.ensembles:
+            self.ensembles[key] = backend.infer_ensemble(self.run, classifier)
+        return self.ensembles[key]
 
 
 def load_benchmark(experiment):

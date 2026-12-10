@@ -142,7 +142,9 @@ def _gpu_lock(device, gpu_index):
     # would bypass the lock still taken by training and benchmark processes.
     directory = CACHE / "detectors"
     directory.mkdir(parents=True, exist_ok=True)
-    with (directory / f"gpu{gpu_index}_inference.lock").open("a") as stream:
+    path = directory / f"gpu{gpu_index}_inference.lock"
+    # NFS exclusive flock needs write access without append mode or truncation.
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR, 0o666), "r+b") as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
         yield (stream.fileno(),)
 
