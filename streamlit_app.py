@@ -136,9 +136,9 @@ def main():
         parser.error("--gpu-index must be nonnegative")
     experiment = args.experiment_dir.resolve()
 
-    st.set_page_config(page_title="WildFC Image Detection", layout="wide")
-    st.title("WildFC Image Detection")
-    st.caption("CIS 5810 · Computer vision project")
+    st.set_page_config(page_title="AI Image Detection", layout="wide")
+    st.title("AI Image Detection")
+    st.caption("CIS-5810 Computer Vision & Computational Photography Final Project")
     st.write("Classifies images as Real or AI-generated. The model uses these same two classes for every input.")
 
     if "wildfc_session" not in st.session_state:
