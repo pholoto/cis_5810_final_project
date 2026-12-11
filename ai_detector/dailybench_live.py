@@ -142,6 +142,57 @@ class DailyBenchLive(InferenceBackend):
             raise InferenceError(f"Cannot read DailyBench {self.mode} benchmark: {exc}") from exc
 
 
+def compare_workers(backends, chosen, args, detector_atol, ensemble_atol):
+    """Alternate pass order without dropping any workstation filesystem caches."""
+    import numpy as np
+    from .inference import CUDA_CAP_BYTES, RSS_LIMIT_KIB
+
+    reference = backends["binary"]
+    reports = []
+    for index, (_, row) in enumerate(chosen):
+        path = ROOT / row["path"]
+        timings, runs, ensembles = {}, {}, {}
+        order = (1, 2) if index % 2 == 0 else (2, 1)
+        for position, workers in enumerate(order):
+            start = perf_counter()
+            run = reference.infer_detectors(path, device=args.device, gpu_index=args.gpu_index,
+                                            workers=workers)
+            _require(run.image_sha256 == row["sha256"], f"Live image hash mismatch: {path}")
+            predictions = {mode: backend.infer_ensemble(run, args.classifier)
+                           for mode, backend in backends.items()}
+            runs[workers] = run
+            ensembles[workers] = predictions
+            timings[workers] = {
+                "pass_order": position + 1, "end_to_end_seconds": perf_counter() - start,
+                "detector_seconds": run.seconds,
+                "detectors": {item.name: {
+                    "seconds": item.seconds, "peak_host_rss_bytes": item.peak_host_rss_bytes,
+                    "peak_cuda_allocated_bytes": item.peak_cuda_allocated_bytes,
+                    "peak_cuda_reserved_bytes": item.peak_cuda_reserved_bytes,
+                } for item in run.detectors},
+                "sampled_aggregate_worker_rss_bytes": run.sampled_aggregate_rss_bytes,
+                "sequential_peak_worker_rss_bytes": max(item.peak_host_rss_bytes for item in run.detectors)
+                if workers == 1 else None,
+                "worker_rss_budget_bytes": 2 * RSS_LIMIT_KIB * 1024 if workers == 2 else None,
+                "allocator_upper_bound_bytes": workers * CUDA_CAP_BYTES if args.device == "cuda" else None,
+                "ensemble_predictions": {mode: result.prediction for mode, result in predictions.items()},
+            }
+        first, second = (reference._run_scores(runs[n])[0] for n in (1, 2))
+        errors = np.abs(first - second)
+        scores_passed = bool((errors <= detector_atol).all() and ((first > .5) == (second > .5)).all())
+        modes = {}
+        for mode in backends:
+            a, b = (ensembles[n][mode] for n in (1, 2))
+            error = max(abs(x - y) for x, y in zip(a.scores, b.scores, strict=True))
+            modes[mode] = {"max_abs_error": error, "passed": a.prediction == b.prediction and error <= ensemble_atol}
+        reports.append({"path": row["path"], "runs": timings,
+                        "speedup": timings[1]["end_to_end_seconds"] / timings[2]["end_to_end_seconds"],
+                        "detector_abs_errors": dict(zip(DETECTOR_ORDER, errors.tolist(), strict=True)),
+                        "ensemble_comparison": modes,
+                        "passed": scores_passed and all(result["passed"] for result in modes.values())})
+    return reports
+
+
 def main():
     import argparse
     import json
@@ -156,13 +207,21 @@ def main():
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     parser.add_argument("--count", type=int, choices=range(1, 11), default=2)
     parser.add_argument("--classifier", choices=CLASSIFIERS, default="svm_rbf")
+    parser.add_argument("--compare-workers", action="store_true",
+                        help="Benchmark one and two workers on the same fixed images")
     args = parser.parse_args()
     try:
         backends = {mode: DailyBenchLive(args.output, args.run_dir, mode) for mode in LABELS}
         binary = backends["binary"]
-        frozen_data, cache, _ = load_cache(binary.root, binary.data)
+        frozen_data = binary.frozen
+        if not args.compare_workers:
+            frozen_data, cache, _ = load_cache(binary.root, binary.data)
         heldout = [(i, row) for i, row in enumerate(frozen_data.rows) if row["partition"] == "test"]
         chosen = sorted(heldout, key=lambda item: item[1]["sha256"])[:args.count]
+        if args.compare_workers:
+            results = compare_workers(backends, chosen, args, LIVE_DETECTOR_ATOL, LIVE_ENSEMBLE_ATOL)
+            print(json.dumps(results, indent=2, allow_nan=False))
+            return int(not results or any(not record["passed"] for record in results))
         reports = {}
         for mode, backend in backends.items():
             data = backend.checked_artifact(backend.report_protocol(), "heldout_predictions.csv")

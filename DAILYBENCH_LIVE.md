@@ -36,9 +36,9 @@ saved evaluation for the numerical check.
 ```
 
 DailyBench multiclass and RBF SVM are the defaults. Use the configuration
-selector above the existing Analyze Image and Benchmark tabs. Each uploaded
-image runs through eight sequential, isolated detector subprocesses using
-the existing allocator safeguards. DailyBench mode or classifier changes
+selector above the existing Analyze Image and Benchmark tabs. Eight isolated
+detector subprocesses use the existing allocator safeguards and run
+sequentially by default. DailyBench mode or classifier changes
 reuse that image's detector scores in the same Streamlit session. Individual
 detector scores remain binary and classifier scores are uncalibrated.
 
@@ -57,3 +57,35 @@ The GPU lock retains the existing filename and exclusive lock behavior.
 It opens the descriptor read/write, without append or truncation, for
 compatibility with NFS locking. Sequential inference still waits for
 other compatible GPU work holding that lock.
+
+## Compare sequential and concurrent execution
+
+From the existing environment on the workstation, run:
+
+```bash
+.venv/bin/python -m ai_detector.dailybench_live --device cuda --gpu-index 0 --count 2 --compare-workers
+```
+
+This runs one and two workers on the same two fixed held-out images, alternating
+which configuration runs first. Pass order helps interpret filesystem-cache
+effects, but neither pass guarantees cold storage. The command compares all
+eight live detector scores and both RBF SVM outputs, with the same tolerances
+as cached replay. It fits no models. Reported wall time includes worker
+startup, lock waits, detector execution and both classifier evaluations.
+Compare the measured speedup before selecting **Concurrent (2 workers)**
+for a new image in Streamlit. **Sequential** is the default.
+
+Each concurrent job has the legacy exclusive GPU lock and the continuation
+trainer's host reservation. Workers inherit the descriptors and carry
+independent logs and results. Each worker retains the 7.5 GB CUDA allocator
+cap, giving a 15 GB allocator upper bound. Two-worker CUDA requires at least
+24 GiB device capacity and checks free memory before model execution. The
+host monitor admits work with at least 20 GiB available, samples worker RSS
+against 8 GiB per worker and 16 GiB combined, and preserves 4 GiB of available
+host memory at sample points. These are sampled safeguards, not kernel
+limits. CUDA context, driver, other-user and non-allocator memory is outside
+the allocator bound. Per-worker peaks are measured; concurrent aggregate
+RSS is sampled, and aggregate CUDA usage is bounded only for the allocator.
+NFS and model loading can erase speedup. A failed concurrent run returns no
+scores. Retry with **Sequential** if admission fails or a worker runs out
+of memory.

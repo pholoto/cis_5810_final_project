@@ -102,7 +102,7 @@ class DemoSession:
     def can_analyze(self):
         return self.key is not None and self.run is None and not self.running
 
-    def analyze(self, backend, upload, progress):
+    def analyze(self, backend, upload, progress, *, workers=1):
         if not self.can_analyze:
             return
         key = self.key
@@ -114,7 +114,8 @@ class DemoSession:
                 path = Path(directory) / f"image{upload.suffix}"
                 path.write_bytes(upload.data)
                 run = backend.infer_detectors(path, device=key.device,
-                                               gpu_index=key.gpu_index or 0, progress=progress)
+                                               gpu_index=key.gpu_index or 0, progress=progress,
+                                               **({"workers": workers} if workers != 1 else {}))
             if self.key == key:
                 self.run = run
         finally:

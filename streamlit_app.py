@@ -73,6 +73,8 @@ def show_result(session, classifier, backend, mode):
 def analyze_tab(experiment, gpu_index, session, backend, mode):
     classifier = st.selectbox("Ensemble classifier", CLASSIFIERS, format_func=CLASSIFIER_LABELS.__getitem__)
     device = st.radio("Execution device", ("cuda", "cpu"), horizontal=True, format_func=str.upper)
+    workers = st.radio("Detector execution", (1, 2), horizontal=True,
+                       format_func={1: "Sequential", 2: "Concurrent (2 workers)"}.__getitem__)
     uploaded = st.file_uploader(
         "Upload an image", type=["jpg", "jpeg", "png", "webp"], max_upload_size=MAX_UPLOAD_MIB,
         help="Single JPEG, PNG or WebP. Up to 6,000 pixels per side and 16 megapixels.",
@@ -98,13 +100,20 @@ def analyze_tab(experiment, gpu_index, session, backend, mode):
         if requested and session.can_analyze:
             bar = st.progress(0, text="Preparing detector inference…")
 
+            active = set()
+
             def progress(event):
-                verb = "Running" if event.started else "Finished"
+                if event.started:
+                    active.add(event.detector)
+                else:
+                    active.discard(event.detector)
+                names = ", ".join(DETECTOR_LABELS[name] for name in sorted(active))
+                detail = f"Running {names}" if names else f"Finished {DETECTOR_LABELS[event.detector]}"
                 bar.progress(event.completed / event.total,
-                             text=f"{verb} {DETECTOR_LABELS[event.detector]} · {event.completed}/{event.total} complete")
+                             text=f"{detail} · {event.completed}/{event.total} complete")
 
             try:
-                session.analyze(backend(), upload, progress)
+                session.analyze(backend(), upload, progress, workers=workers)
             except (InferenceError, DemoError, OSError) as exc:
                 show_inference_error("Detector inference", exc)
                 st.info("Check the selected device and experiment setup, then retry Analyze Image.")

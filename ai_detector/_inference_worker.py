@@ -1,15 +1,18 @@
 """Run one detector in a fresh process so its memory and imports are reclaimed."""
 
 import argparse
+import ctypes
 from dataclasses import asdict
 import hashlib
 import json
+import os
 from pathlib import Path
 import resource
+import signal
 from time import perf_counter
 
 from .config import UP, configure_environment
-from .inference import DETECTOR_ORDER, DetectorPrediction, _read_json, _require
+from .inference import CUDA_CAP_BYTES, DETECTOR_ORDER, DetectorPrediction, _read_json, _require
 from .manifests import manifest_digest
 
 
@@ -24,7 +27,7 @@ def score_logits(logits, binary):
     return float(score)
 
 
-def predict(name, checkpoint, image_path, device, expected):
+def predict(name, checkpoint, image_path, device, expected, *, concurrent=False):
     import torch
     from PIL import Image, ImageOps
     from .artifacts import inference_signature
@@ -61,7 +64,11 @@ def predict(name, checkpoint, image_path, device, expected):
     if is_cuda:
         _require(torch.cuda.is_available(), "Selected GPU unavailable")
         total = torch.cuda.get_device_properties(0).total_memory
-        torch.cuda.set_per_process_memory_fraction(min(7_500_000_000, int(total * 0.8)) / total)
+        if concurrent:
+            free, _ = torch.cuda.mem_get_info()
+            _require(total >= 24 * 1024**3 and free >= CUDA_CAP_BYTES + 3 * 1024**3,
+                     "Insufficient CUDA headroom for concurrent inference. Select Sequential.")
+        torch.cuda.set_per_process_memory_fraction(min(CUDA_CAP_BYTES, int(total * 0.8)) / total)
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
         torch.cuda.reset_peak_memory_stats()
@@ -92,10 +99,18 @@ def main():
     parser.add_argument("image", type=Path)
     parser.add_argument("result", type=Path)
     parser.add_argument("device", choices=("cpu", "cuda:0"))
+    parser.add_argument("--parent-pid", type=int)
+    parser.add_argument("--concurrent", action="store_true")
     args = parser.parse_args()
+    if args.parent_pid is not None:
+        # Arm Linux parent-death notification before model loading and check the fork/exec race.
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(1, signal.SIGKILL, 0, 0, 0):
+            raise OSError(ctypes.get_errno(), "Cannot arm worker parent-death signal")
+        _require(os.getppid() == args.parent_pid, "Detector supervisor has already exited")
     configure_environment(offline=True)
     data = predict(args.name, args.checkpoint, args.image, args.device,
-                   _read_json(args.result.with_name("expected.json")))
+                   _read_json(args.result.with_name("expected.json")), concurrent=args.concurrent)
     args.result.write_text(json.dumps(asdict(data), allow_nan=False), encoding="utf-8")
 
 

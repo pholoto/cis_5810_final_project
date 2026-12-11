@@ -137,6 +137,8 @@ class LiveTests(unittest.TestCase):
             self.assertEqual(app.selectbox[0].value, "svm_rbf")
             self.assertEqual(app.selectbox[1].value, "svm_rbf")
             self.assertEqual(len(app.selectbox[1].options), 7)
+            self.assertEqual(app.radio[1].value, 1)
+            app.radio[1].set_value(2).run()
             self.assertEqual([len(frame.value) for frame in app.dataframe if "Method" in frame.value], [6, 1])
             app.file_uploader[0].set_value(("demo.png", image_bytes(), "image/png")).run()
             app.button[0].click().run()
@@ -160,6 +162,7 @@ class LiveTests(unittest.TestCase):
             self.assertEqual(app.selectbox[0].value, "meta_mlp")
             self.assertFalse(app.exception)
             predict.assert_called_once()
+            self.assertEqual(predict.call_args.kwargs["workers"], 2)
 
 
 if __name__ == "__main__":

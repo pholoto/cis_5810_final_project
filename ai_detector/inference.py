@@ -9,11 +9,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Lock
-from time import perf_counter
+from time import perf_counter, sleep
 import warnings
 
 from .config import CACHE, ROOT
@@ -29,6 +30,9 @@ CLASSIFIERS = (
 DEFAULT_EXPERIMENT = ROOT / "reports/wildfc_demo"
 FEATURE_TRANSFORM = "ai_detector.ensemble.transform_scores"
 _CPU_PREDICTION_LOCK = Lock()
+CUDA_CAP_BYTES = 7_500_000_000
+RSS_LIMIT_KIB = 8 * 1024**2
+HOST_HEADROOM_KIB = 4 * 1024**2
 
 
 class InferenceError(RuntimeError):
@@ -64,6 +68,7 @@ class DetectorRun:
     protocol_sha256: str
     device: str
     gpu_index: int | None
+    sampled_aggregate_rss_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -149,26 +154,119 @@ def _gpu_lock(device, gpu_index):
         yield (stream.fileno(),)
 
 
-def _run_detector(name, checkpoint, expected, image, device, gpu_index, work):
+def _start_detector(name, checkpoint, expected, image, device, gpu_index, work, lock_fds, *,
+                    concurrent=False):
+    work.mkdir(exist_ok=True)
     result = work / "result.json"
     result.unlink(missing_ok=True)
     command = [
         sys.executable, "-m", "ai_detector._inference_worker", name,
-        str(checkpoint), str(image), str(result), device,
+        str(checkpoint), str(image), str(result), device, "--parent-pid", str(os.getpid()),
     ]
+    if concurrent:
+        command.append("--concurrent")
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu_index) if device == "cuda:0" else "",
-               OMP_NUM_THREADS="2", MKL_NUM_THREADS="2", OPENBLAS_NUM_THREADS="2")
+               OMP_NUM_THREADS="2", MKL_NUM_THREADS="2", OPENBLAS_NUM_THREADS="2",
+               NUMEXPR_NUM_THREADS="2")
     with (work / "expected.json").open("w", encoding="utf-8") as stream:
         json.dump(expected, stream)
-    with (work / "worker.log").open("w+b") as log, _gpu_lock(device, gpu_index) as lock_fds:
-        # The child inherits the lock so it remains held if the parent exits.
-        process = subprocess.run(command, cwd=ROOT, env=env, stdout=log,
-                                 stderr=subprocess.STDOUT, pass_fds=lock_fds, check=False)
-        if process.returncode:
-            log.seek(max(0, log.tell() - 8192))
+    with (work / "worker.log").open("wb") as log:
+        launch = subprocess.Popen if concurrent else subprocess.run
+        return launch(command, cwd=ROOT, env=env, stdout=log,
+                      stderr=subprocess.STDOUT, pass_fds=lock_fds)
+
+
+def _read_detector(name, process, work):
+    if process.returncode:
+        with (work / "worker.log").open("rb") as log:
+            log.seek(max(0, os.fstat(log.fileno()).st_size - 8192))
             detail = log.read().decode(errors="replace").strip()
-            raise InferenceError(f"{name} worker exited with status {process.returncode}: {detail}")
-    return DetectorPrediction(**_read_json(result))
+        raise InferenceError(f"{name} worker exited with status {process.returncode}: {detail}")
+    return DetectorPrediction(**_read_json(work / "result.json"))
+
+
+def _reap(processes):
+    for process in processes:
+        if process.poll() is None:
+            process.kill()
+    for process in processes:
+        process.wait()
+
+
+def _run_detector(name, checkpoint, expected, image, device, gpu_index, work):
+    with _gpu_lock(device, gpu_index) as lock_fds:
+        process = _start_detector(name, checkpoint, expected, image, device, gpu_index, work, lock_fds)
+        return _read_detector(name, process, work)
+
+
+def _memory_kib(path, field):
+    try:
+        with path.open() as stream:
+            return next(int(line.split()[1]) for line in stream if line.startswith(field))
+    except (FileNotFoundError, ProcessLookupError, StopIteration):
+        return None
+
+
+@contextmanager
+def _host_lock():
+    import fcntl
+
+    directory = CACHE / "detectors"
+    directory.mkdir(parents=True, exist_ok=True)
+    host = hashlib.sha256(socket.gethostname().encode()).hexdigest()[:20]
+    path = directory / f"dailybench_{host}_host_training.lock"
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR, 0o666), "r+b") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise InferenceError("Host memory reservation busy. Wait for the other job or select Sequential.") from exc
+        yield stream.fileno()
+
+
+def _run_concurrent(checkpoints, metadata, image, device, gpu_index, work, progress, accept):
+    pending = iter(DETECTOR_ORDER)
+    active = {}
+    count = peak_kib = 0
+    # Use the same exclusive reservation as sequential inference and legacy jobs.
+    # Children inherit its descriptor, and never try to acquire the lock again.
+    with _host_lock() as host_fd, _gpu_lock(device, gpu_index) as gpu_fds:
+        lock_fds = (host_fd, *gpu_fds)
+        try:
+            available = _memory_kib(Path("/proc/meminfo"), "MemAvailable:")
+            _require(available is not None and available >= 2 * RSS_LIMIT_KIB + HOST_HEADROOM_KIB,
+                     "Concurrent inference needs 20 GiB available host memory. Select Sequential.")
+            while count < len(DETECTOR_ORDER):
+                for _ in range(2 - len(active)):
+                    name = next(pending, None)
+                    if name is None:
+                        break
+                    if progress:
+                        progress(Progress(name, count, len(DETECTOR_ORDER), started=True))
+                    directory = work / name
+                    active[name] = _start_detector(name, checkpoints[name], metadata[name], image,
+                                                   device, gpu_index, directory, lock_fds, concurrent=True)
+                rss = [_memory_kib(Path(f"/proc/{process.pid}/status"), "VmRSS:") or 0
+                       for process in active.values()]
+                peak_kib = max(peak_kib, sum(rss))
+                available = _memory_kib(Path("/proc/meminfo"), "MemAvailable:")
+                _require(max(rss, default=0) <= RSS_LIMIT_KIB and sum(rss) <= 2 * RSS_LIMIT_KIB
+                         and available is not None and available >= HOST_HEADROOM_KIB,
+                         "Concurrent inference exceeded the host memory budget. Select Sequential.")
+                for name, process in tuple(active.items()):
+                    if process.poll() is not None:
+                        result = _read_detector(name, process, work / name)
+                        _require(result.peak_host_rss_bytes <= RSS_LIMIT_KIB * 1024,
+                                 f"{name} exceeded the worker memory budget. Select Sequential.")
+                        accept(name, result)
+                        del active[name]
+                        count += 1
+                        if progress:
+                            progress(Progress(name, count, len(DETECTOR_ORDER), started=False))
+                if active:
+                    sleep(.05)
+        finally:
+            _reap(tuple(active.values()))
+    return peak_kib * 1024
 
 
 @dataclass
@@ -263,8 +361,9 @@ class InferenceBackend:
             metadata[name] = dict(checkpoint_sha256=checkpoint_hash, inference_signature=signature)
         return manifest, metadata
 
-    def infer_detectors(self, image_path, *, device="cpu", gpu_index=0, progress=None):
-        """Run detectors in order. Call progress(Progress) before and after each worker."""
+    def infer_detectors(self, image_path, *, device="cpu", gpu_index=0, progress=None, workers=1):
+        """Return ordered results and report completions from the calling thread."""
+        _require(type(workers) is int and workers in (1, 2), "Choose one or two detector workers")
         _require(device in ("cpu", "cuda", "cuda:0"), "Device must be cpu, cuda, or cuda:0")
         _require(type(gpu_index) is int and gpu_index >= 0, "GPU index must be a nonnegative integer")
         device = "cuda:0" if device == "cuda" else device
@@ -286,23 +385,32 @@ class InferenceBackend:
                     name: _artifact(self.root, f"checkpoints/{name}/finetuned.pt")
                     for name in DETECTOR_ORDER
                 }
-                results = []
-                for index, name in enumerate(DETECTOR_ORDER):
-                    if progress:
-                        progress(Progress(name, index, len(DETECTOR_ORDER), started=True))
-                    result = _run_detector(name, checkpoints[name], metadata[name], image,
-                                           device, gpu_index, work)
+                results = {}
+
+                def accept(name, result):
                     _require(result.name == name and result.prediction == int(result.score > 0.5)
                              and result.checkpoint_sha256 == metadata[name]["checkpoint_sha256"]
                              and result.inference_signature == {
                                  **metadata[name]["inference_signature"], "device": device
                              } and 0 <= result.score <= 1,
                              f"{name}: invalid detector worker result")
-                    results.append(result)
-                    if progress:
-                        progress(Progress(name, index + 1, len(DETECTOR_ORDER), started=False))
-                run = DetectorRun(tuple(results), perf_counter() - start, image_hash,
-                                  self.protocol_sha256, device, gpu_index if device != "cpu" else None)
+                    results[name] = result
+
+                peak = None
+                if workers == 2:
+                    peak = _run_concurrent(checkpoints, metadata, image, device, gpu_index,
+                                           work, progress, accept)
+                else:
+                    for index, name in enumerate(DETECTOR_ORDER):
+                        if progress:
+                            progress(Progress(name, index, len(DETECTOR_ORDER), started=True))
+                        accept(name, _run_detector(name, checkpoints[name], metadata[name], image,
+                                                   device, gpu_index, work / name))
+                        if progress:
+                            progress(Progress(name, index + 1, len(DETECTOR_ORDER), started=False))
+                run = DetectorRun(tuple(results[name] for name in DETECTOR_ORDER), perf_counter() - start,
+                                  image_hash, self.protocol_sha256, device,
+                                  gpu_index if device != "cpu" else None, peak)
                 self._run_scores(run)
                 return run
         except (OSError, ValueError, TypeError, KeyError) as exc:
